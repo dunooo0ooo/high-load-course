@@ -12,3 +12,8 @@ providers:
     type: file
     options:
       path: /etc/grafana/provisioning/dashboards/PaymentClientErrors.json
+  - name: Payment executor
+    folder: bombardier
+    type: file
+    options:
+      path: /etc/grafana/provisioning/dashboards/PaymentExecutor.json
