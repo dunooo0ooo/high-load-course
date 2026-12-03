@@ -1,29 +1,31 @@
 package ru.quipy.payments.logic
-import org.slf4j.Logger
+
+import io.micrometer.core.instrument.Gauge
+import io.micrometer.core.instrument.MeterRegistry
+import io.micrometer.core.instrument.Timer
 import org.slf4j.LoggerFactory
-import org.springframework.beans.factory.annotation.Autowired
 import org.springframework.stereotype.Service
-import ru.quipy.common.utils.CallerBlockingRejectedExecutionHandler
 import ru.quipy.common.utils.LeakingBucketRateLimiter
 import ru.quipy.common.utils.NamedThreadFactory
 import ru.quipy.core.EventSourcingService
 import ru.quipy.payments.api.PaymentAggregate
 import java.time.Duration
-import java.util.*
+import java.util.UUID
 import java.util.concurrent.PriorityBlockingQueue
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
+import kotlin.math.ceil
 
 @Service
-class OrderPayer {
-
+class OrderPayer(
+    private val paymentESService: EventSourcingService<UUID, PaymentAggregate, PaymentAggregateState>,
+    private val paymentService: PaymentService,
+    paymentAccounts: List<PaymentExternalSystemAdapter>,
+    meterRegistry: MeterRegistry,
+) {
     companion object {
-        val logger: Logger = LoggerFactory.getLogger(OrderPayer::class.java)
-        private const val INPUT_RATE_LIMIT_PER_SEC = 11L
-        private const val INPUT_BUCKET_CAPACITY = 264
-        private const val QUEUE_CAPACITY = 253
-        private const val WORKER_COUNT = 14
-        private const val RETRY_AFTER_DELAY_MS = 500L
+        private val logger = LoggerFactory.getLogger(OrderPayer::class.java)
     }
 
     private class PaymentTask(val deadline: Long, private val action: () -> Unit) : Runnable, Comparable<PaymentTask> {
@@ -31,55 +33,69 @@ class OrderPayer {
         override fun compareTo(other: PaymentTask): Int = deadline.compareTo(other.deadline)
     }
 
-    @Autowired
-    private lateinit var paymentESService: EventSourcingService<UUID, PaymentAggregate, PaymentAggregateState>
-
-    @Autowired
-    private lateinit var paymentService: PaymentService
-
+    private val accountLimits = paymentAccounts.filter { it.isEnabled() }.map { it.limits() }.also {
+        require(it.isNotEmpty()) { "At least one payment account must be enabled" }
+    }
+    private val averageTaskMillis = accountLimits.sumOf { it.averageProcessingTime.toMillis().coerceAtLeast(1L) }
+    private val throughputPerSecond = accountLimits.minOf {
+        minOf(it.rateLimitPerSec.toDouble(), it.parallelRequests * 1000.0 / it.averageProcessingTime.toMillis().coerceAtLeast(1L))
+    }
+    private val workerCount = (accountLimits.sumOf { it.parallelRequests } + ceil(throughputPerSecond * averageTaskMillis / 1000.0).toInt()).coerceAtLeast(1)
+    private val inputRatePerSecond = accountLimits.minOf { it.rateLimitPerSec }
     private val inputRateLimiter = LeakingBucketRateLimiter(
-        rate = INPUT_RATE_LIMIT_PER_SEC,
-        window = Duration.ofSeconds(1),
-        bucketSize = INPUT_BUCKET_CAPACITY,
+        inputRatePerSecond.toLong(),
+        Duration.ofSeconds(1),
+        workerCount + inputRatePerSecond,
     )
-
-    private val queue = PriorityBlockingQueue<Runnable>(QUEUE_CAPACITY)
-
     private val paymentExecutor = ThreadPoolExecutor(
-        WORKER_COUNT,
-        WORKER_COUNT,
+        workerCount,
+        workerCount,
         0L,
         TimeUnit.MILLISECONDS,
-        queue,
+        PriorityBlockingQueue<Runnable>(workerCount),
         NamedThreadFactory("payment-submission-executor"),
-        CallerBlockingRejectedExecutionHandler()
+        ThreadPoolExecutor.AbortPolicy(),
     )
+    private val queueWait = Timer.builder("payment.executor.queue.wait")
+        .publishPercentileHistogram()
+        .register(meterRegistry)
+    private val rejected = meterRegistry.counter("payment.executor.rejected")
+
+    init {
+        Gauge.builder("payment.executor.active", paymentExecutor) { it.activeCount.toDouble() }.register(meterRegistry)
+        Gauge.builder("payment.executor.queued", paymentExecutor) { it.queue.size.toDouble() }.register(meterRegistry)
+        logger.info("Payment executor started with {} workers for {}", workerCount, accountLimits.map { it.accountName })
+    }
 
     @Synchronized
     fun processPayment(orderId: UUID, amount: Int, paymentId: UUID, deadline: Long): Long {
-        if (queue.size >= QUEUE_CAPACITY) {
-            throw PaymentQueueFullException(
-                retryAfter = System.currentTimeMillis() + RETRY_AFTER_DELAY_MS
-            )
+        val createdAt = System.currentTimeMillis()
+        val expectedWaitMillis = paymentExecutor.queue.size * 1000.0 / throughputPerSecond
+        if (deadline - createdAt <= averageTaskMillis + expectedWaitMillis) {
+            rejected.increment()
+            throw PaymentQueueFullException(System.currentTimeMillis() + retryAfterMillis())
         }
         if (!inputRateLimiter.tick()) {
-            throw PaymentQueueFullException(
-                retryAfter = System.currentTimeMillis() + RETRY_AFTER_DELAY_MS
-            )
+            rejected.increment()
+            throw PaymentQueueFullException(System.currentTimeMillis() + retryAfterMillis())
         }
-        val createdAt = System.currentTimeMillis()
-        paymentExecutor.execute(PaymentTask(deadline) {
-            val createdEvent = paymentESService.create {
-                it.create(
-                    paymentId,
-                    orderId,
-                    amount
-                )
-            }
-            logger.trace("Payment ${createdEvent.paymentId} for order $orderId created.")
 
-            paymentService.submitPaymentRequest(paymentId, amount, createdAt, deadline)
-        })
+        try {
+            paymentExecutor.execute(PaymentTask(deadline) {
+                queueWait.record(System.currentTimeMillis() - createdAt, TimeUnit.MILLISECONDS)
+                val createdEvent = paymentESService.create { it.create(paymentId, orderId, amount) }
+                logger.trace("Payment ${createdEvent.paymentId} for order $orderId created.")
+                paymentService.submitPaymentRequest(paymentId, amount, createdAt, deadline)
+            })
+        } catch (e: RuntimeException) {
+            if (e is RejectedExecutionException) {
+                rejected.increment()
+                throw PaymentQueueFullException(System.currentTimeMillis() + retryAfterMillis())
+            }
+            throw e
+        }
         return createdAt
     }
+
+    private fun retryAfterMillis(): Long = accountLimits.maxOf { it.averageProcessingTime.toMillis() }.coerceAtLeast(1L)
 }

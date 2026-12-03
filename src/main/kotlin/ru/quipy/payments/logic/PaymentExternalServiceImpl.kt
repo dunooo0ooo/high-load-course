@@ -42,7 +42,7 @@ class PaymentExternalSystemAdapterImpl(
     private val rateLimitPerSec = properties.rateLimitPerSec
     private val parallelRequests = properties.parallelRequests
 
-    private val attemptTimeoutMillis = (minimumRequestBudgetMillis * 3 / 2).coerceAtLeast(1L)
+    private val attemptTimeoutMillis = (minimumRequestBudgetMillis * 3).coerceAtLeast(1L)
     private val client = OkHttpClient.Builder()
         .retryOnConnectionFailure(false) // Handle HTTP 408 in the payment retry loop.
         .eventListenerFactory(paymentMetrics.attemptLatency(accountName))
@@ -206,6 +206,8 @@ class PaymentExternalSystemAdapterImpl(
     }
 
     override fun price() = properties.price
+
+    override fun limits() = properties
 
     override fun isEnabled() = properties.enabled
 
